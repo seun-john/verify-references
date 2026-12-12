@@ -2,6 +2,8 @@
 """Batch-check DOIs for existence and pull back their real metadata.
 
 An unregistered DOI is the strongest single signal that a citation was invented.
+A DOI counts as unregistered only when Crossref, DataCite and doi.org itself (which
+knows every registration agency) all say it does not exist.
 A registered one is only the start of the check -- compare the metadata printed
 here against what the citation claims, because a real DOI attached to the wrong
 title is a common fabrication pattern.
@@ -30,8 +32,19 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DOI_RE = re.compile(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", re.IGNORECASE)
-TRAILING_JUNK = ".,;:)]}>\"'"
+# A DOI suffix may hold almost any printable character: SICI DOIs carry "<" and ">"
+# (10.1002/(SICI)1097-4636(199707)36:1<1::AID-JBM1>3.0.CO;2-T) and Ecological Society
+# DOIs carry "[" and "]". So the suffix runs to whitespace, a comma, a quote mark or a URL
+# query, and brackets that belong to the surrounding prose are trimmed afterwards.
+DOI_RE = re.compile(r"10\.\d{4,9}/[^\s,\"\u201c\u201d\u2018\u2019\u00ab\u00bb?#]+", re.IGNORECASE)
+TRAILING_JUNK = ".,;:'"
+PAIRS = {")": "(", "]": "[", ">": "<", "}": "{"}
+
+# A DOI broken over a line ends in "-", "." or "/" at the end of the line. The next line
+# continues it unless it starts a new reference ("2. Smith, J." or "Smith, J.").
+WRAPPED = re.compile(r"(10\.\d{4,9}/\S*?[-./])[ \t]*\r?\n[ \t]*(?=(\S+))")
+NEW_ENTRY = re.compile(r"^(?:\[?\d{1,4}[.)\]]|[A-Z][\w'\u2019\-]*,)$|^[A-Z][a-z]+$")
+PERCENT_DOI = re.compile(r"10\.\d{4,9}%2[Ff]\S+")
 
 # Word autocorrects hyphens inside DOIs into en dashes, so a pasted or extracted
 # reference list routinely contains "10.1007/978-3-031-34688-0" with one or more of
@@ -47,17 +60,68 @@ DASH_FIX = str.maketrans({
 UA = "verify-references/1.0 (https://github.com/; citation verification)"
 
 
+def _trim(doi):
+    """Drop punctuation and unbalanced closing brackets that belong to the prose around a DOI."""
+    if "</" in doi:  # the DOI was the text of an HTML link
+        doi = doi[: doi.index("</")]
+    while doi:
+        last = doi[-1]
+        if last in TRAILING_JUNK:
+            doi = doi[:-1]
+        elif last in PAIRS and doi.count(PAIRS[last]) < doi.count(last):
+            doi = doi[:-1]
+        else:
+            break
+    return doi
+
+
+def _unwrap(text):
+    """Rejoin DOIs broken over a line. Returns the text and, for each rejoined DOI, the
+    character the break followed, so a lookup miss can be reported as a likely copy slip."""
+    joins = []
+
+    def join(m):
+        head, nxt = m.group(1), m.group(2)
+        if NEW_ENTRY.match(nxt.rstrip(".")) or NEW_ENTRY.match(nxt):
+            return m.group(0)
+        joins.append(head)
+        return head
+
+    return WRAPPED.sub(join, text), joins
+
+
+def extract(text):
+    """Pull DOIs out of arbitrary text, de-duplicated, order preserved.
+
+    Each item is {"doi", "wrapped"}: wrapped is None for an ordinary DOI, "joined" (with
+    "break" the character the line ended on) for one rejoined across a line break, and "cut"
+    for one that ends at a line break in "-" or "." and could not be rejoined."""
+    text = text.translate(DASH_FIX)
+    text = PERCENT_DOI.sub(lambda m: urllib.parse.unquote(m.group(0)), text)
+    text, joins = _unwrap(text)
+    seen, out = set(), []
+    for m in DOI_RE.finditer(text):
+        raw = m.group(0)
+        if re.search(r"%[0-9A-Fa-f]{2}", raw):
+            raw = urllib.parse.unquote(raw)
+        doi = _trim(raw)
+        key = doi.lower()
+        if key in seen or "/" not in doi or doi.endswith("/"):
+            continue
+        seen.add(key)
+        item = {"doi": doi, "wrapped": None}
+        joined = [h for h in joins if doi.startswith(h) and len(doi) > len(h)]
+        if joined:
+            item.update(wrapped="joined", head=joined[0])
+        elif raw[-1:] in "-." and text[m.end():m.end() + 2].lstrip(" \t")[:1] in ("\n", "\r"):
+            item["wrapped"] = "cut"
+        out.append(item)
+    return out
+
+
 def extract_dois(text):
     """Pull DOIs out of arbitrary text, de-duplicated, order preserved."""
-    text = text.translate(DASH_FIX)
-    seen, out = set(), []
-    for raw in DOI_RE.findall(text):
-        doi = raw.rstrip(TRAILING_JUNK)
-        key = doi.lower()
-        if key not in seen:
-            seen.add(key)
-            out.append(doi)
-    return out
+    return [item["doi"] for item in extract(text)]
 
 
 def fetch(url, accept="application/json", tries=4):
@@ -159,6 +223,28 @@ def looks_truncated(doi):
     return len(suffix) < 5
 
 
+def from_doi_org(doi):
+    """Ask doi.org itself, which knows every registration agency (mEDRA, JaLC, KISTI, CNKI,
+    Airiti, ...), not only Crossref and DataCite. Returns (status, meta): meta is None when
+    the handle does not exist (404) or doi.org did not answer clearly."""
+    if re.search(r"(?:^|/)\.\.?(?:/|$)", doi):
+        # "." and ".." segments would move the request to another path on doi.org
+        return None, None
+    quoted = urllib.parse.quote(doi, safe="/")
+    status, body = fetch("https://doi.org/api/handles/" + quoted)
+    if status != 200 or not isinstance(body, dict) or body.get("responseCode") != 1:
+        return status, None
+    url = next((v.get("data", {}).get("value") for v in body.get("values") or []
+                if v.get("type") == "URL"), None)
+    agency = "doi.org"
+    ra_status, ra = fetch("https://doi.org/ra/" + quoted)
+    if ra_status == 200 and isinstance(ra, list) and ra and isinstance(ra[0], dict) and ra[0].get("RA"):
+        agency = ra[0]["RA"]
+    return status, {"registrant": agency, "title": "", "authors": [], "year": None,
+                    "container": "", "volume": None, "issue": None, "pages": None,
+                    "type": None, "url": url}
+
+
 def check(doi, email=None):
     status, meta = from_crossref(doi, email)
     if meta:
@@ -168,12 +254,46 @@ def check(doi, email=None):
         if ds_meta:
             return {"doi": doi, "status": "REGISTERED", "http": ds_status, **ds_meta}
         if ds_status == 404:
+            # Crossref and DataCite are two of about ten agencies. Only doi.org can say a
+            # DOI does not exist anywhere.
+            h_status, h_meta = from_doi_org(doi)
+            if h_meta:
+                return {"doi": doi, "status": "REGISTERED", "http": h_status, **h_meta}
+            if h_status != 404:
+                return {"doi": doi, "status": "UNCLEAR", "http": h_status,
+                        "note": "Crossref and DataCite do not hold it, and doi.org did not answer"}
             if looks_truncated(doi):
                 return {"doi": doi, "status": "TRUNCATED?", "http": 404}
             return {"doi": doi, "status": "NOT REGISTERED", "http": 404}
     if status is None:
         return {"doi": doi, "status": "NETWORK ERROR", "http": None}
     return {"doi": doi, "status": "UNCLEAR", "http": status}
+
+
+def check_item(item, email=None):
+    """check() for one extracted DOI, allowing for a line break in the source.
+
+    A DOI that was rejoined across a line break, or cut at one, and that no registry holds
+    is far more likely a copy slip than an invention, so it is reported TRUNCATED? with a
+    note, never NOT REGISTERED. When the break followed a hyphen, the DOI is also tried
+    without it, since PDF hyphenation adds hyphens that are not part of the DOI."""
+    doi = item["doi"]
+    res = check(doi, email)
+    if res["status"] != "NOT REGISTERED" or not item.get("wrapped"):
+        return res
+    head = item.get("head") or ""
+    if item["wrapped"] == "joined" and head.endswith("-"):
+        alt = head[:-1] + doi[len(head):]
+        alt_res = check(alt, email)
+        if alt_res["status"] == "REGISTERED":
+            alt_res["note"] = "the source splits this DOI over a line break after a hyphen; " \
+                              "found without the hyphen"
+            return alt_res
+    note = ("rejoined across a line break in the source, but no registry holds it; check the "
+            "DOI in the source document" if item["wrapped"] == "joined" else
+            "the source breaks the line inside this DOI, so it is probably cut short; check the "
+            "source document")
+    return {**res, "status": "TRUNCATED?", "note": note}
 
 
 def coverage_block(results):
@@ -218,6 +338,8 @@ def render(results):
             "UNCLEAR": "?   ",
         }.get(r["status"], "?   ")
         print(f"{mark} {r['doi']:<{width}}  {r['status']}")
+        if r.get("note"):
+            print(f"     note: {r['note']}")
         if r.get("title"):
             authors = r.get("authors") or []
             shown = authors[0] if authors else "?"
@@ -273,14 +395,14 @@ def main():
     if not text.strip() and not sys.stdin.isatty():
         text += "\n" + sys.stdin.read()
 
-    dois = extract_dois(text)
-    if not dois:
+    items = extract(text)
+    if not items:
         sys.exit("No DOIs found. Pass them as arguments, via --file, or on stdin.")
 
     results = []
-    for i, doi in enumerate(dois):
-        results.append(check(doi, args.email))
-        if i + 1 < len(dois):
+    for i, item in enumerate(items):
+        results.append(check_item(item, args.email))
+        if i + 1 < len(items):
             time.sleep(args.delay)
 
     block = coverage_block(results)
