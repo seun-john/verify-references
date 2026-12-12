@@ -111,12 +111,28 @@ chapter differs, which editions and reprints explain as often as an error), `AMB
 `NETWORK ERROR`. The last three are undecided: `NOT FOUND` is a prompt to look elsewhere, never
 a verdict, because open indexes miss books, theses, reports and much else. A title match is
 accepted only when the title is very close, and a citation with only a publisher or institution
-is never matched to a journal article or chapter that shares its title. Entries should look like
-`Author, A. (2020). Title. Journal, 12(3), 45-67.` (APA style); entries with a DOI are skipped
+is never matched to a journal article or chapter that shares its title. It reads APA
+(`Author, A. (2020). Title. Journal, 12(3), 45-67.`), numbered lists and endnotes (`1.`, `[2]`),
+Harvard (`Author, A. (2020) 'Title', Journal, 12(3), pp. 45-67.`), Turabian and Chicago notes
+(`Given Surname, "Title," Journal 12, no. 3 (2020): 45-67.`), Vancouver
+(`Surname AB, Other C. Title. Journal. 2020;12(3):45-67.`) and endnotes with the year after the
+journal. A reference wrapped over two lines is joined back together, British and American
+spellings of a title count as the same (`utilisation` and `utilization`), and an organisation
+author is reported as `not compared` rather than silently skipped. Entries with a DOI are skipped
 unless you pass `--all`. It stops if neither index answers a control query, rather than report
 false absences.
 
 **Coverage.** All three scripts end by saying how much they could decide, for example `Coverage: decided 41 of 48 DOIs; 7 could not be checked (network_error 7)`. In `--json` mode the line goes to stderr so stdout stays JSON. `check_dois.py --json` still prints a bare list; add `--with-coverage` to get `{"coverage": ..., "results": [...]}` instead. `check_books.py --json` and `check_titles.py --json` have a `coverage` key next to `results`. A DOI is decided when a registry answered clearly (registered, not registered, or truncated); `UNCLEAR` and `NETWORK ERROR` are undecided. A book is decided when a catalogue answered (found, or not in the catalogues, which is a prompt to look, not a verdict); a failed lookup or a title too short to search is undecided. Entries that do not look like books are not checked unless you pass `--all`, and the notes say how many were left out. `--min-coverage PCT` exits 3 when fewer than PCT percent were decided; for DOIs an unregistered DOI (exit 1) still wins.
+
+`check_dois.py` rejoins a DOI broken over a line, reads DOIs that contain `<>[]` (SICI and
+Ecological Society DOIs) or `%2F`, and asks doi.org itself (which knows every registration
+agency, such as mEDRA and JaLC) before it calls a DOI `NOT REGISTERED`. A DOI that was broken over
+a line and is still not found is reported `TRUNCATED?`, never `NOT REGISTERED`. `check_books.py`
+reads numbered lists and counts every line it could not read in the coverage notes.
+
+**Network.** The scripts need outbound HTTPS to api.crossref.org, api.datacite.org, doi.org,
+api.openalex.org, openlibrary.org and www.googleapis.com. Behind a firewall that blocks them, the
+control query fails and the script stops rather than report false absences.
 
 The tests in `tests/` run offline: `python -m pytest tests`.
 

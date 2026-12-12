@@ -77,6 +77,33 @@ def tokens(text):
     return [t for t in fold(text).split() if t not in STOP]
 
 
+# British and American spellings of the same word. Indexes keep the publisher's spelling, and
+# students re-spell titles, so "utilisation" must meet "utilization". Both sides are folded the
+# same way, so a rule that also changes an unrelated word ("exercise") does no harm.
+_SPELLING = [
+    (re.compile(r"is(ation|ations|e|ed|es|ing|er|ers)$"), r"iz\1"),
+    (re.compile(r"ys(e|ed|es|ing)$"), r"yz\1"),
+    (re.compile(r"(?<=\w\w)our(s|ed|ing|ite|ites|able)?$"), r"or\1"),
+    (re.compile(r"(?<=\w\w)tre(s)?$"), r"ter\1"),
+    (re.compile(r"ae|oe"), "e"),
+    (re.compile(r"(?<=[aeiou])ll(ed|ing|or|ors|er|ers)$"), r"l\1"),
+    (re.compile(r"ogue(s)?$"), r"og\1"),
+    (re.compile(r"^programme(s)?$"), r"program\1"),
+    (re.compile(r"^(defen|licen|offen|preten)ce(s)?$"), r"\1se\2"),
+]
+
+
+def spelling(text):
+    """fold(), with British spellings turned into American ones word by word."""
+    out = []
+    for word in fold(text).split():
+        if len(word) > 4:
+            for pattern, repl in _SPELLING:
+                word = pattern.sub(repl, word)
+        out.append(word)
+    return " ".join(out)
+
+
 def main_title(title):
     """The title before a subtitle separator (a colon or a spaced dash)."""
     return re.split(r"\s*:\s*|\s+-\s+", title or "", maxsplit=1)[0]
@@ -85,38 +112,56 @@ def main_title(title):
 def title_score(cited, record):
     """1.0 for the same title. Titles that differ only in the subtitle still count when the
     main title has at least three meaningful words, so short generic titles cannot match."""
-    a, b = fold(cited), fold(record)
+    a, b = spelling(cited), spelling(record)
     if not a or not b:
         return 0.0
     score = difflib.SequenceMatcher(None, a, b).ratio()
     main_a, main_b = main_title(cited), main_title(record)
-    if len(tokens(main_a)) >= 3 and fold(main_a) == fold(main_b):
+    if len(tokens(main_a)) >= 3 and spelling(main_a) == spelling(main_b):
         return max(score, 0.9)
-    ta, tb = set(tokens(cited)), set(tokens(record))
+    ta, tb = set(tokens(a)), set(tokens(b))
     if ta and tb and len(ta & tb) / len(ta | tb) < 0.8:
         score = min(score, 0.8)  # an extra word or two is a different title
     return score
 
 
 def same_journal(cited, record):
-    a = [t for t in tokens(cited) if len(t) > 1]  # drop stray initials such as "U S A"
+    """Is the cited journal the record's journal? An abbreviation counts ("Malar J" is
+    "Malaria Journal"), but every word of the record's name must be accounted for, so a
+    journal whose name merely contains the cited one is a different journal: "Lancet" is not
+    "The Lancet Global Health", and "Public Health" is not "BMC Public Health"."""
+    record = re.split(r"\s*[:(]", record or "", maxsplit=1)[0]  # drop a subtitle or a place
+    # single letters stay in, so the "A" of "U S A" can stand for "America"
+    a_all = [t for t in fold(cited).split() if t not in STOP or len(t) == 1]
+    a = [t for t in a_all if len(t) > 1]  # stray initials such as "U S A" do not count as words
     b = tokens(record)
     if not a or not b or a == b:
         return True
-    ja, jb = " ".join(a), " ".join(b)
-    if ja in jb or jb in ja:
-        return True
     pos = matched = 0
-    for t in a:  # abbreviation: each cited word starts the next matching record word
+    covered = set()
+    for t in a_all:  # abbreviation: each cited word starts the next matching record word
+        if t == "usa" and b[pos:pos + 3] == ["united", "states", "america"]:
+            covered.update(range(pos, pos + 3))
+            matched += 1
+            pos += 3
+            continue
         k = pos
         while k < len(b) and not b[k].startswith(t[: max(1, min(len(t), 3))]):
             k += 1
         if k < len(b):
-            matched += 1
+            if len(t) > 1:
+                matched += 1
+            covered.add(k)
             pos = k + 1
-    if matched / len(a) >= 0.75:
-        return True
-    return len(set(a) & set(b)) / len(set(a) | set(b)) >= 0.5
+    return matched / len(a) >= 0.75 and len(covered) == len(b)
+
+
+def journal_of(rest):
+    """The journal name at the start of the text after a title: up to the first comma or
+    semicolon, and before the volume number or year."""
+    name = re.split(r"[,;]", (rest or "").strip(), maxsplit=1)[0]
+    name = re.split(r"\.?\s+(?=\d)|\.\s*(?=\d{4})", name, maxsplit=1)[0]
+    return name.strip().rstrip(".").strip()
 
 
 _GENERIC_INSTITUTION = {"university", "college", "institute", "school", "research", "archive",
@@ -135,42 +180,145 @@ def same_institution(cited, record):
     return not wanted or bool(set(wanted) & set(rec))
 
 
+# Leading numbering from Word lists and endnotes: "1.", "2)", "[3]", "(4)".
+NUMBERING = re.compile(r"^\s*(?:\[\d{1,4}\]|\(\d{1,4}\)|\d{1,4}[.)])\s+")
+PAREN_YEAR = re.compile(r"\((n\.d\.|\d{4})[a-z]?\)")
+BARE_YEAR = re.compile(r"(?<![\d/.-])((?:1[5-9]|20)\d{2})[a-z]?(?![\d/-])")
+# A title in quotation marks: Harvard ('Title',), Turabian and Chicago endnotes ("Title,").
+# An apostrophe inside a word ("Women's") is not a closing quote.
+QUOTED = re.compile(r"""(?:(?<=[\s(])|^)(?:"(?P<d>[^"]{8,}?)"|“(?P<c>[^”]{8,}?)”"""
+                    r"""|['‘](?P<s>.{8,}?)['’](?=[,.;:]?(?:\s|$)))""")
+# Author blocks that are not followed by a year in brackets.
+_NAME = r"[A-Z][\w'’\-]+(?:\s[A-Z][\w'’\-]+)?"
+_INITIALS = r"(?:[A-Z]\.\s?){1,3}"
+APA_AUTHORS = re.compile(r"^(?P<first>" + _NAME + r"),\s" + _INITIALS +
+                         r"(?:(?:,\s*|\s+)(?:and\s+|&\s+)?" + _NAME + r",\s" + _INITIALS + r")*"
+                         r"(?:,?\s*et al\.)?\s+(?=[A-Z0-9\"'“‘])")
+VANCOUVER_AUTHORS = re.compile(r"^(?P<first>" + _NAME + r")\s[A-Z]{1,4}"
+                               r"(?:,\s" + _NAME + r"\s[A-Z]{1,4})*(?:,?\s*et al)?\.\s+")
+# Abbreviations whose full stop does not end a title.
+_ABBREV_ANY_CASE = {"e.g", "i.e", "vs", "cf", "viz", "approx", "al", "etc"}
+_ABBREV_CAPITAL = {"St", "No", "Nos", "Dr", "Mr", "Mrs", "Ms", "Prof", "Vol", "Fig", "Mt", "Ft"}
+_ORGANISATION = re.compile(r"\b(?:Organi[sz]ation|Ministry|Institute|Federal|National|Commission|"
+                           r"Council|Agency|Bureau|Department|Association|Society|University|"
+                           r"Fund|Bank|Programme|Program|Office|Centre|Center|Foundation|Group)\b")
+
+
+def _ends_title(text):
+    """Does a full stop at the end of text end the title? Not after an initial ("U.S.")
+    or a common abbreviation ("e.g.", "vs.", "et al.", "St.", "No.")."""
+    if re.search(r"(?:^|[\s.])[A-Z]\.$", text):
+        return False
+    word = re.search(r"([\w.]+)\.$", text)
+    if word:
+        w = word.group(1)
+        if w.lower() in _ABBREV_ANY_CASE or w in _ABBREV_CAPITAL:
+            return False
+    return True
+
+
+def split_title(after):
+    """(title, rest): the title runs to the first sentence end that is not an abbreviation."""
+    for m in re.finditer(r"[.?!](?=\s|$)", after):
+        end = m.end()
+        if after[m.start()] != "." or _ends_title(after[:end]):
+            return after[:end].rstrip(".").strip(), (after[end:].strip() or None)
+    return after.rstrip(".").strip() or None, None
+
+
+def _surname_from_lead(lead):
+    """The first author's surname from the text before a title or year, or None for an
+    organisation. "Adewuyi, E. O., ..." and "Emmanuel O. Adewuyi and Asa Auta," both give
+    "Adewuyi"."""
+    lead = PAREN_YEAR.sub("", lead).strip(" .,;:")
+    m = re.match(r"^([^,(]+?),\s", lead + " ")
+    if m and len(m.group(1).split()) <= 3 and not _ORGANISATION.search(m.group(1)):
+        return m.group(1).strip()
+    # Given name first (Turabian and Chicago notes): "Emmanuel O. Adewuyi and Asa Auta"
+    first = re.split(r",|\s+and\s+|\s+&\s+", lead, maxsplit=1)[0].strip()
+    words = first.split()
+    if 2 <= len(words) <= 4 and not _ORGANISATION.search(first) and \
+            all(re.match(r"[A-Z]", w) for w in words) and re.match(r"[A-Z][a-z]", words[-1]):
+        return words[-1].rstrip(".")
+    return None
+
+
 def parse_entry(line):
-    """Pull the first author's surname, year, title and the text after the title out of an
-    APA-like entry. Fields it cannot find are None."""
+    """Pull the first author's surname, year, title and the text after the title out of a
+    reference. Reads APA and numbered APA, Harvard ('Title'), Turabian/Chicago endnotes
+    ("Title,"), Vancouver (Surname AB. Title. Journal. 2019;...) and endnotes with the year
+    after the journal (Surname, A. Title. Journal, 19(1), 2019). Fields it cannot find are
+    None."""
     text = line.translate(DASH).strip()
     text = re.sub(r"\s+", " ", text)
+    text = NUMBERING.sub("", text, count=1)
     doi = DOI_RE.search(text)
-    year = re.search(r"\((n\.d\.|\d{4})[a-z]?\)", text)
-    surname = None
-    title = rest = None
-    if year:
-        lead = text[: year.start()].strip()
-        m = re.match(r"^([^,(]+?),\s", lead + " ")
-        if m and len(m.group(1).split()) <= 3:
-            surname = m.group(1).strip()
-        after = text[year.end():].lstrip(" .,:;")
-        m = re.match(r"(?P<t>.+?[.?!])(?:\s+(?P<r>.*))?$", after)
-        # do not end a title at an initial such as "U.S."
+    year_m = PAREN_YEAR.search(text)
+    surname = title = rest = None
+    year = None if not year_m or year_m.group(1) == "n.d." else int(year_m.group(1))
+    q = QUOTED.search(text)
+    if q and year_m and not (q.end() <= year_m.start()
+                             or not text[year_m.end():q.start()].strip(" .,:;")):
+        q = None  # a quoted word inside an APA title, not a quoted title
+    if q:
+        title = (q.group("d") or q.group("c") or q.group("s")).strip().rstrip(",.;:").strip()
+        rest = text[q.end():].lstrip(" .,;:") or None
+        surname = _surname_from_lead(text[:q.start()])
+        if not year_m:
+            y = BARE_YEAR.search(rest or "") or BARE_YEAR.search(text[:q.start()])
+            year = int(y.group(1)) if y else None
+    elif year_m:
+        surname = _surname_from_lead(text[: year_m.start()])
+        after = text[year_m.end():].lstrip(" .,:;")
+        title, rest = split_title(after)
+    else:
+        m = APA_AUTHORS.match(text) or VANCOUVER_AUTHORS.match(text)
         if m:
-            end = m.end("t")
-            while end < len(after) and re.search(r"(?:^|[\s.])[A-Z]\.$", after[:end]) and end < len(after):
-                nxt = re.search(r"[.?!](?=\s|$)", after[end:])
-                if not nxt:
-                    break
-                end += nxt.end()
-            title = after[:end].rstrip(".")
-            rest = after[end:].strip() or None
-        else:
-            title = after.rstrip(".")
+            surname = m.group("first").strip()
+            title, rest = split_title(text[m.end():])
+            y = BARE_YEAR.search(rest or "")
+            year = int(y.group(1)) if y else None
     return {
         "raw": line.strip(),
         "surname": surname,
-        "year": None if not year or year.group(1) == "n.d." else int(year.group(1)),
+        "year": year,
         "title": title,
         "rest": rest,
         "has_doi": bool(doi),
     }
+
+
+def _starts_entry(line):
+    """Does this line look like the start of a new reference?"""
+    return bool(NUMBERING.match(line)
+                or re.match(r"[A-Z][\w'’\-]+(?:\s[A-Z][\w'’\-]+)?,\s", line)
+                or re.match(r"[A-Z][\w'’\-]+\s[A-Z]{1,4}[,.]\s", line)
+                or re.match(r".{0,150}?\((?:n\.d\.|\d{4})[a-z]?\)", line))
+
+
+def join_wrapped(lines):
+    """Join a reference that runs over several lines (as text copied from a PDF does) back
+    into one line. A line continues the one before it when it starts in lower case or with a
+    digit that is not list numbering, or when the line before does not end a reference (no
+    full stop, or a comma, hyphen, "and" or "&") and this line does not start a new one.
+    Blank lines always separate references."""
+    out = []
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            out.append("")
+            continue
+        prev = out[-1] if out else ""
+        cont = prev and ((re.match(r"[a-z]", line) and not re.match(r"(?:van|von|de|da|du|al|el|di|le|la)[\s-]", line))
+                         or (re.match(r"\d", line) and not NUMBERING.match(line))
+                         or re.search(r"(?:[,\-&:]|\band)$", prev)
+                         or (not re.search(r"[.?!\"'”’]$|\d$|/\S*$", prev)
+                             and not _starts_entry(line)))
+        if cont:
+            out[-1] = prev + ("" if prev.endswith("-") and re.match(r"[a-z]", line) else " ") + line
+        else:
+            out.append(line)
+    return [l for l in out if l]
 
 
 def fetch(url, tries=3):
@@ -242,8 +390,8 @@ def openalex_search(title, surname):
     for item in data.get("results", []):
         families = []
         for a in item.get("authorships") or []:
-            name = (a.get("author") or {}).get("display_name") or ""
-            families.append(name.split()[-1] if name else "")
+            # the whole name: the surname is not always last (see compare())
+            families.append((a.get("author") or {}).get("display_name") or "")
         source = ((item.get("primary_location") or {}).get("source") or {}).get("display_name")
         year = item.get("publication_year")
         out.append({
@@ -290,13 +438,15 @@ def compare(cited, record):
     disagreement there is not a finding. Fields either side lacks are not compared."""
     differences, review = [], []
     families = [fold(f) for f in record["families"] if f]
-    if cited["surname"] and families and fold(cited["surname"]).split()[-1:] != families[0].split()[-1:]:
+    # OpenAlex gives whole names, and some African names are stored surname first
+    # ("Adewuyi Emmanuel"), so the cited surname may be any word of the first name.
+    if cited["surname"] and families and fold(cited["surname"]).split()[-1] not in families[0].split():
         differences.append("first author")
     if cited["year"] and record["years"] and cited["year"] not in record["years"]:
         (review if record.get("type") in _BOOK_TYPES else differences).append("year")
     rest = cited["rest"] or ""
     if record.get("type") in _JOURNAL_TYPES and record["container"] and cited_is_journal_article(cited):
-        if not same_journal(rest.split(",")[0], record["container"]):
+        if not same_journal(journal_of(rest), record["container"]):
             differences.append("journal")
     if record.get("type") in ("dissertation", "thesis") and record["container"] and rest:
         if not same_institution(rest, record["container"]):
@@ -306,7 +456,7 @@ def compare(cited, record):
 
 def first_author_of(record):
     families = [fold(f) for f in record["families"] if f]
-    return families[0].split()[-1] if families and families[0].split() else None
+    return " ".join(sorted(families[0].split())) if families and families[0].split() else None
 
 
 def pick(cited, candidates):
@@ -364,6 +514,15 @@ def check(cited, searches=None):
             title_similarity=round(score, 3),
             match={k: rec[k] for k in ("source", "title", "families", "years", "container", "type", "doi")},
         )
+        # Say what could not be compared, so a FOUND for an organisation author (WHO, NPC and
+        # ICF) or an undated entry is not read as a full match.
+        not_compared = []
+        if not cited["surname"] or not any(rec["families"]):
+            not_compared.append("first author")
+        if not cited["year"] or not rec["years"]:
+            not_compared.append("year")
+        if not_compared:
+            result["not_compared"] = not_compared
     else:
         result["status"] = "NOT FOUND"
     return result
@@ -424,6 +583,9 @@ def render(rows, live):
             print(f"     {first} | {m['container'] or m['type']} | {','.join(map(str, m['years']))} | {m['source']}")
             if r["differences"]:
                 print("     differs from the citation in: " + ", ".join(r["differences"]))
+            if r.get("not_compared"):
+                print("     not compared: " + ", ".join(r["not_compared"]) +
+                      " (missing from the citation or the record)")
             if r.get("review"):
                 print("     " + ", ".join(r["review"]) + " differs, but books are reprinted and re-edited: check the edition")
         print()
@@ -458,7 +620,7 @@ def main():
             lines += fh.read().splitlines()
     if not lines and not sys.stdin.isatty():
         lines += sys.stdin.read().splitlines()
-    entries = [parse_entry(l) for l in lines if len(l.strip()) >= 30]
+    entries = [parse_entry(l) for l in join_wrapped(lines) if len(l.strip()) >= 30]
     if not args.all:
         entries = [e for e in entries if not e["has_doi"]]
     if not entries:
