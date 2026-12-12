@@ -31,6 +31,7 @@ import json
 import re
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -61,6 +62,52 @@ BOOK_CUES = re.compile(
     re.I,
 )
 ENTRY = re.compile(r"^(?:[A-Z][\wÀ-ſ'’.\-]+.{0,150}?)\((?:n\.d\.|\d{4}[a-z]?)\)")
+# Leading numbering from Word lists and endnotes: "1.", "2)", "[3]", "(4)".
+NUMBERING = re.compile(r"^\s*(?:\[\d{1,4}\]|\(\d{1,4}\)|\d{1,4}[.)])\s*")
+# Strong book marks: an edition, a university press, "Publishers".
+STRONG_BOOK = re.compile(r"\(\d+(?:st|nd|rd|th)\s+ed\.\)|\bUniversity Press\b|\bPublishers?\b|\bEds?\.\)?", re.I)
+# Journal marks: "10(2)", "53, 100-120", "Vol. 5", "pp." after a volume.
+ARTICLE = re.compile(r"\b\d+\s*\(\s*\d+[^)]*\)|,\s*\d+\s*,\s*e?\d+\s*-\s*e?\d+|\bVol\.?\s*\d", re.I)
+
+
+def looks_like_book(line):
+    """A book cue (publisher, press, edition) and no sign of a journal volume and pages.
+
+    "SAGE Open, 10(2), 1-12" and "Oxford Economic Papers, 53, 100-120" name book
+    publishers but are journal articles; sending them to book catalogues only produces a
+    NOT IN CATALOGUES row that reads like a problem."""
+    line = line.translate(DASH)
+    if STRONG_BOOK.search(line):
+        return True
+    return bool(BOOK_CUES.search(line)) and not ARTICLE.search(line)
+
+
+# A surname that starts in lower case ("van der Berg, J.", "de Souza, M.", "al-Amin, K.")
+# starts a new reference; it does not continue the line before.
+PARTICLE = re.compile(r"^(?:van|von|der|den|de|da|das|dos|del|della|di|du|le|la|ter|ten|al|el|bin|ibn)"
+                      r"(?:\s+|-)(?:[a-z]+\s+)?[A-Z]")
+
+
+def join_wrapped(lines):
+    """Join a reference that runs over several lines (as text copied from a PDF does) back
+    into one line. A line continues the one before it when it starts with a lower-case
+    letter or a digit that is not list numbering, or when the line before ends mid-phrase
+    (a comma, a hyphen, "and" or "&"). Blank lines always separate references."""
+    out = []
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            out.append("")
+            continue
+        prev = out[-1] if out else ""
+        cont = prev and ((re.match(r"[a-z]", line) and not PARTICLE.match(line))
+                         or (re.match(r"\d", line) and not NUMBERING.match(line))
+                         or re.search(r"(?:[,\-&:]|\band)$", prev))
+        if cont:
+            out[-1] = prev + ("" if prev.endswith("-") and re.match(r"[a-z]", line) else " ") + line
+        else:
+            out.append(line)
+    return [l for l in out if l]
 
 
 def fetch(url, tries=4):
@@ -137,14 +184,21 @@ def parse(entry):
     }
 
 
+def _fold(s):
+    s = unicodedata.normalize("NFKD", s or "")
+    return "".join(c for c in s if not unicodedata.combining(c)).lower()
+
+
 def _match(cited, cand_title, cand_authors, cand_year):
-    """Strict: substantial title overlap, plus the surname on the record."""
+    """Strict: substantial title overlap, plus the surname on the record.
+
+    The surname must be a whole name on the record: "Ade" is not "Adeyemi"."""
     ov = overlap(cited["title"], cand_title)
     if ov < 0.6:
         return None
-    sur = cited["surname"].lower()
-    authors = " ".join(cand_authors or []).lower()
-    author_ok = bool(sur) and sur in authors
+    sur = _fold(cited["surname"])
+    authors = _fold(" ".join(cand_authors or []))
+    author_ok = bool(sur) and bool(re.search(r"(?<!\w)" + re.escape(sur) + r"(?!\w)", authors))
     if not author_ok and ov < 0.85:
         return None
     year_note = ""
@@ -270,7 +324,7 @@ def check(cited, live):
     return {"status": "NOT IN CATALOGUES", "match": None, "searched": tried}
 
 
-def coverage_block(rows, title_too_short=0, not_book_like=0):
+def coverage_block(rows, title_too_short=0, not_book_like=0, not_parsed=0):
     """The shared coverage block. A reference is decided when a catalogue answered for it
     (FOUND or NOT IN CATALOGUES); undecided when every lookup failed, or its title was too
     short to search for. Entries that do not look like books are not items: they are noted."""
@@ -287,6 +341,11 @@ def coverage_block(rows, title_too_short=0, not_book_like=0):
         notes.append("%d entr%s did not look like a book and %s not checked (use --all)"
                      % (not_book_like, "y" if not_book_like == 1 else "ies",
                         "was" if not_book_like == 1 else "were"))
+    if not_parsed:
+        notes.append("%d line%s not in a form this script can read (it needs "
+                      "'Author, A. (Year). Title.'), so %s not checked"
+                      % (not_parsed, " was" if not_parsed == 1 else "s were",
+                         "it was" if not_parsed == 1 else "they were"))
     return {"unit": "references", "items": items, "decided": items - undecided,
             "undecided": undecided, "reasons": dict(sorted(reasons.items())),
             "suppressed": 0, "notes": notes}
@@ -362,17 +421,24 @@ def main():
         lines += sys.stdin.read().splitlines()
 
     cands = []
-    not_book_like = 0
-    for l in lines:
-        l = l.strip()
-        if len(l) < 30 or not ENTRY.match(l):
+    not_book_like = not_parsed = 0
+    for l in join_wrapped(lines):
+        l = NUMBERING.sub("", l, count=1).strip()
+        if not ENTRY.match(l):
+            # Every input line is accounted for: one this script cannot read is counted in
+            # the coverage notes rather than silently dropped. Headings ("References") and
+            # very short lines are not references.
+            if len(l) >= 30:
+                not_parsed += 1
             continue
-        if args.all or BOOK_CUES.search(l):
+        if args.all or looks_like_book(l):
             cands.append(l)
         else:
             not_book_like += 1
     if not cands:
-        sys.exit("No book-like references found. Pass --all to check every entry.")
+        extra = (" %d line%s not in the 'Author, A. (Year). Title.' form this script reads."
+                 % (not_parsed, " was" if not_parsed == 1 else "s were")) if not_parsed else ""
+        sys.exit("No book-like references found. Pass --all to check every entry." + extra)
 
     if not self_test():
         sys.exit("Matcher self-test failed -- title matching is broken. Aborting "
@@ -391,7 +457,7 @@ def main():
             continue
         rows.append({"cited": cited, "res": check(cited, live)})
 
-    block = coverage_block(rows, title_too_short, not_book_like)
+    block = coverage_block(rows, title_too_short, not_book_like, not_parsed)
     if args.json:
         json.dump({"sources_live": live, "coverage": block, "results": rows}, sys.stdout,
                   indent=2, ensure_ascii=False)
